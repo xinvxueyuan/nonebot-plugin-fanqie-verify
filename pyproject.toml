@@ -251,6 +251,7 @@ allowed-confusables = [
 ]
 "src/plugins/nonebot_plugin_fanqie_verify/services/verification/flow.py" = [
     "PLR0911",  # verification flow branches into many distinct terminal paths
+    "PLR0913",  # helper functions thread optional record for trace-bound retry
 ]
 "src/plugins/nonebot_plugin_fanqie_verify/handle/qq/adapters/onebot11/default/verification.py" = [
     "TC001",  # real runtime annotations required for NoneBot signature resolution

@@ -16,7 +16,13 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from nonebot import logger
-from openai import AsyncOpenAI, OpenAIError
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    OpenAIError,
+)
 
 from ...core.config import plugin_config
 from . import policy
@@ -26,6 +32,8 @@ if TYPE_CHECKING:
 
 # HTTP 状态码语义常量。
 _STATUS_INSUFFICIENT_BALANCE = 402
+_STATUS_TOO_MANY_REQUESTS = 429
+_STATUS_SERVER_ERROR_MIN = 500
 
 # 视觉模型判定结果 JSON 中的字段名（英文键，跨模型稳定）。
 _VERDICT_PROMPT = """\
@@ -198,6 +206,15 @@ class VisionInsufficientBalanceError(Exception):
     """
 
 
+class VisionUnavailableError(Exception):
+    """视觉上游服务暂时不可用（超时 / 连接失败 / HTTP 5xx / HTTP 429）。
+
+    属于第三方（DeepSeek）服务故障而非成员截图问题，由
+    :func:`vision_fallback` 识别后抛出；调用方（flow）据此单独提示
+    「识别服务暂时不可用」，不扣成员的重试次数。
+    """
+
+
 def _is_insufficient_balance(exc: OpenAIError) -> bool:
     """判定异常是否为「账户余额不足」：HTTP 402 或响应体携带该提示。"""
     if getattr(exc, "status_code", None) == _STATUS_INSUFFICIENT_BALANCE:
@@ -209,22 +226,45 @@ def _is_insufficient_balance(exc: OpenAIError) -> bool:
     return False
 
 
-async def vision_fallback(image_url: str, group_id: int) -> VisionVerdict | None:
+def _is_upstream_unavailable(exc: OpenAIError) -> bool:
+    """判定异常是否为视觉上游服务暂时不可用（超时/连接失败/5xx/429）。"""
+    if isinstance(exc, (APITimeoutError, APIConnectionError)):
+        return True
+    if isinstance(exc, APIStatusError):
+        status_code = exc.status_code
+        return (
+            status_code >= _STATUS_SERVER_ERROR_MIN
+            or status_code == _STATUS_TOO_MANY_REQUESTS
+        )
+    return False
+
+
+async def vision_fallback(
+    image_url: str,
+    group_id: int,
+    *,
+    trace_id: str | None = None,
+    user_id: int | None = None,
+) -> VisionVerdict | None:
     """用视觉模型对截图做兜底判定。
 
     未启用、未配置 key 或调用失败时返回 ``None``（由调用方回退到原有
     失败处理）。调用成功时返回 :class:`VisionVerdict`。调用被 API 以
-    「账户余额不足」（HTTP 402）拒绝时抛 :class:`VisionInsufficientBalanceError`。
+    「账户余额不足」（HTTP 402）拒绝时抛 :class:`VisionInsufficientBalanceError`；
+    上游服务暂时不可用（超时/连接失败/5xx/429）时抛
+    :class:`VisionUnavailableError`。
 
     Args:
         image_url: 截图的可公开访问 URL。
         group_id: 群号（用于读取该群作者白名单）。
+        trace_id: 发起本次调用的验证会话 trace，仅用于日志上下文。
+        user_id: 发起本次提交的成员 QQ 号，仅用于日志上下文。
 
     Returns:
         视觉判定结果；不可用时为 ``None``。
 
     """
-    cfg = _vision_config()
+    cfg = _vision_config(group_id=group_id, user_id=user_id, trace_id=trace_id)
     if cfg is None:
         return None
     base, key, model = cfg
@@ -251,47 +291,100 @@ async def vision_fallback(image_url: str, group_id: int) -> VisionVerdict | None
     except OpenAIError as exc:
         if _is_insufficient_balance(exc):
             logger.warning(
-                "视觉调用被拒：账户余额不足（HTTP 402） group={} model={}: {}",
+                "视觉调用被拒：账户余额不足（HTTP 402） "
+                "group={} user={} trace={} model={}: {}",
                 group_id,
+                user_id,
+                trace_id,
                 model,
                 exc,
             )
             raise VisionInsufficientBalanceError(str(exc)) from exc
-        logger.warning("视觉兜底调用异常: {}", exc)
+        if _is_upstream_unavailable(exc):
+            logger.warning(
+                "视觉兜底上游服务不可用 group={} user={} trace={}: {}",
+                group_id,
+                user_id,
+                trace_id,
+                exc,
+            )
+            raise VisionUnavailableError(str(exc)) from exc
+        logger.warning(
+            "视觉兜底调用异常 group={} user={} trace={}: {}",
+            group_id,
+            user_id,
+            trace_id,
+            exc,
+        )
         return None
 
-    content = _completion_content(completion)
+    content = _completion_content(
+        completion, group_id=group_id, user_id=user_id, trace_id=trace_id
+    )
     if content is None:
         return None
     parsed = _parse_content(content)
     if parsed is None:
-        logger.warning("视觉兜底响应无法解析为 JSON: {}", content[:200])
+        logger.warning(
+            "视觉兜底响应无法解析为 JSON group={} user={} trace={}: {}",
+            group_id,
+            user_id,
+            trace_id,
+            content[:200],
+        )
         return None
     return _verdict_from_dict(parsed, raw=content, prompt=prompt, model=model)
 
 
-def _vision_config() -> tuple[str, str, str] | None:
+def _vision_config(
+    *,
+    group_id: int | None = None,
+    user_id: int | None = None,
+    trace_id: str | None = None,
+) -> tuple[str, str, str] | None:
     """校验并返回视觉兜底配置 (base, key, model)；不可用返回 None。"""
     if not plugin_config.fanqie_vision_enabled:
         return None
     key = plugin_config.fanqie_vision_api_key
     if not key:
-        logger.warning("视觉兜底未配置 API key，跳过")
+        logger.warning(
+            "视觉兜底未配置 API key，跳过 group={} user={} trace={}",
+            group_id,
+            user_id,
+            trace_id,
+        )
         return None
     base = plugin_config.fanqie_vision_api_base or "https://api.deepseek.com"
     model = plugin_config.fanqie_vision_model or "deepseek-v4-flash-vision-exp"
     return base, key, model
 
 
-def _completion_content(completion: Any) -> str | None:
+def _completion_content(
+    completion: Any,
+    *,
+    group_id: int | None = None,
+    user_id: int | None = None,
+    trace_id: str | None = None,
+) -> str | None:
     """从 openai 响应对象中取出 assistant 文本内容；异常时返回 None。"""
     try:
         content = completion.choices[0].message.content
     except (AttributeError, IndexError, TypeError) as exc:
-        logger.warning("视觉兜底响应缺少 content: {}", exc)
+        logger.warning(
+            "视觉兜底响应缺少 content group={} user={} trace={}: {}",
+            group_id,
+            user_id,
+            trace_id,
+            exc,
+        )
         return None
     if not isinstance(content, str) or not content.strip():
-        logger.warning("视觉兜底响应 content 为空")
+        logger.warning(
+            "视觉兜底响应 content 为空 group={} user={} trace={}",
+            group_id,
+            user_id,
+            trace_id,
+        )
         return None
     return content
 

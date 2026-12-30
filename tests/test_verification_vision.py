@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -374,3 +376,157 @@ async def test_insufficient_balance_raises_from_fallback() -> None:
         pytest.raises(vision.VisionInsufficientBalanceError),
     ):
         await vision.vision_fallback("http://x/img.jpg", 123)
+
+
+# ---------------------------------------------------------------------------
+# 上游服务暂时不可用（超时 / 连接失败 / 5xx / 429）：专属异常，不扣重试
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _configured_vision() -> Iterator[None]:
+    """打开视觉兜底并给出完整配置（供上游异常分支测试复用）。"""
+    with (
+        patch.object(vision.plugin_config, "fanqie_vision_enabled", new=True),
+        patch.object(vision.plugin_config, "fanqie_vision_api_key", "sk-test"),
+        patch.object(
+            vision.plugin_config, "fanqie_vision_api_base", "https://api.deepseek.com"
+        ),
+        patch.object(
+            vision.plugin_config, "fanqie_vision_model", "deepseek-v4-flash-vision-exp"
+        ),
+    ):
+        yield
+
+
+def _make_status_error(status_code: int) -> vision.APIStatusError:
+    """构造真实 APIStatusError（带 httpx2 Response，探针已验）。"""
+    import httpx2
+    from openai import APIStatusError
+
+    req = httpx2.Request("POST", "https://api.deepseek.com/chat/completions")
+    resp = httpx2.Response(status_code, request=req)
+    return APIStatusError(
+        f"HTTP {status_code}",
+        response=resp,
+        body={"error": {"message": f"HTTP {status_code}"}},
+    )
+
+
+@pytest.mark.asyncio
+async def test_timeout_raises_unavailable_error() -> None:
+    """APITimeoutError → 抛 VisionUnavailableError（不再当普通调用异常返回 None）。"""
+    import httpx2
+    from openai import APITimeoutError
+
+    req = httpx2.Request("POST", "https://api.deepseek.com/chat/completions")
+    err = APITimeoutError(request=req)
+    with (
+        _configured_vision(),
+        patch(
+            "src.plugins.nonebot_plugin_fanqie_verify.services.verification.vision.AsyncOpenAI",
+            side_effect=err,
+        ),
+        pytest.raises(vision.VisionUnavailableError) as exc_info,
+    ):
+        await vision.vision_fallback(
+            "http://x/img.jpg", 123, trace_id="trace-timeout", user_id=10001
+        )
+    assert str(exc_info.value) == str(err)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [500, 502, 429])
+async def test_upstream_status_error_raises_unavailable(status_code: int) -> None:
+    """HTTP 5xx / 429 → 抛 VisionUnavailableError。"""
+    err = _make_status_error(status_code)
+    with (
+        _configured_vision(),
+        patch(
+            "src.plugins.nonebot_plugin_fanqie_verify.services.verification.vision.AsyncOpenAI",
+            side_effect=err,
+        ),
+        pytest.raises(vision.VisionUnavailableError),
+    ):
+        await vision.vision_fallback("http://x/img.jpg", 123)
+
+
+@pytest.mark.asyncio
+async def test_bad_request_returns_none() -> None:
+    """普通 400 仍按现有行为 warning + 返回 None（走识别失败扣次数）。"""
+    err = _make_status_error(400)
+    with (
+        _configured_vision(),
+        patch(
+            "src.plugins.nonebot_plugin_fanqie_verify.services.verification.vision.AsyncOpenAI",
+            side_effect=err,
+        ),
+    ):
+        assert await vision.vision_fallback("http://x/img.jpg", 123) is None
+
+
+@pytest.mark.asyncio
+async def test_unavailable_warning_logs_context() -> None:
+    """上游不可用日志必须带 group / user / trace 上下文。"""
+    import httpx2
+    from nonebot import logger
+    from openai import APITimeoutError
+
+    req = httpx2.Request("POST", "https://api.deepseek.com/chat/completions")
+    err = APITimeoutError(request=req)
+    messages: list[str] = []
+    handler_id = logger.add(
+        lambda message: messages.append(str(message)), level="WARNING"
+    )
+    try:
+        with (
+            _configured_vision(),
+            patch(
+                "src.plugins.nonebot_plugin_fanqie_verify.services.verification.vision.AsyncOpenAI",
+                side_effect=err,
+            ),
+            pytest.raises(vision.VisionUnavailableError),
+        ):
+            await vision.vision_fallback(
+                "http://x/img.jpg", 123, trace_id="trace-log", user_id=90001
+            )
+    finally:
+        logger.remove(handler_id)
+    joined = "\n".join(messages)
+    assert "group=123" in joined
+    assert "user=90001" in joined
+    assert "trace=trace-log" in joined
+
+
+@pytest.mark.asyncio
+async def test_parse_failure_warning_logs_context() -> None:
+    """响应无法解析为 JSON 的日志同样带 group / user / trace。"""
+    from nonebot import logger
+
+    message = SimpleNamespace(content="不是 JSON")
+    completion = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    client = MagicMock()
+    client.chat.completions.create = AsyncMock(return_value=completion)
+    messages: list[str] = []
+    handler_id = logger.add(lambda raw: messages.append(str(raw)), level="WARNING")
+    try:
+        with (
+            _configured_vision(),
+            patch(
+                "src.plugins.nonebot_plugin_fanqie_verify.services.verification.vision.AsyncOpenAI",
+                return_value=client,
+            ),
+        ):
+            assert (
+                await vision.vision_fallback(
+                    "http://x/img.jpg", 123, trace_id="trace-parse", user_id=777
+                )
+                is None
+            )
+    finally:
+        logger.remove(handler_id)
+    joined = "\n".join(messages)
+    assert "无法解析为 JSON" in joined
+    assert "group=123" in joined
+    assert "user=777" in joined
+    assert "trace=trace-parse" in joined

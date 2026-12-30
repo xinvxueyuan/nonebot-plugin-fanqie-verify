@@ -547,3 +547,111 @@ def test_last_image_message_roundtrip() -> None:
 
     # 其他会话互不影响
     assert store.get_last_image_message("123", "20002") is None
+
+
+@pytest.mark.asyncio
+async def test_try_claim_same_trace_rejected() -> None:
+    """同一 trace 已在处理中时再次 try_claim 应返回 False。"""
+    store = SessionStore()
+    record = _start(store)
+    assert record.trace_id is not None
+    assert store.try_claim("123", "10001", record.trace_id) is True
+    assert store.try_claim("123", "10001", record.trace_id) is False
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_try_claim_takes_over_stale_trace() -> None:
+    """旧 trace 残留占位可被重审后的新 trace 接管。"""
+    store = SessionStore()
+    old = _start(store)
+    assert old.trace_id is not None
+    assert store.try_claim("123", "10001", old.trace_id) is True
+
+    new = _start(store)
+    assert new.trace_id is not None
+    assert new.trace_id != old.trace_id
+    assert store.try_claim("123", "10001", new.trace_id) is True
+    # 接管后同一新 trace 再次申请仍被拒绝
+    assert store.try_claim("123", "10001", new.trace_id) is False
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_release_with_mismatched_trace_keeps_claim() -> None:
+    """Release 传入不匹配 trace 时不得清除当前持有者的 claim。"""
+    store = SessionStore()
+    record = _start(store)
+    assert record.trace_id is not None
+    assert store.try_claim("123", "10001", record.trace_id) is True
+
+    store.release("123", "10001", "stale-trace")
+    assert store.try_claim("123", "10001", record.trace_id) is False
+
+    store.release("123", "10001", record.trace_id)
+    assert store.try_claim("123", "10001", record.trace_id) is True
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_start_clears_stale_claim() -> None:
+    """Start 创建新会话时应把该 key 的旧 claim 清掉（旧会话占位作废）。"""
+    store = SessionStore()
+    _start(store)
+    assert store.try_claim("123", "10001") is True
+
+    _start(store)
+    # 旧占位已作废，无参调用按新会话 trace 取 claim 应成功
+    assert store.try_claim("123", "10001") is True
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_mark_retry_trace_mismatch_returns_none() -> None:
+    """mark_retry 传入不匹配 trace_id 时返回 None 且不改计数与截止时间。"""
+    store = SessionStore()
+    record = _start(store)
+    before_expires = record.expires_at
+
+    updated = store.mark_retry("123", "10001", trace_id="stale-trace")
+    assert updated is None
+    after = store.get("123", "10001")
+    assert after is not None
+    assert after.retry_count == 0
+    assert after.expires_at == before_expires
+
+    # 匹配 trace 时仍正常计数
+    matched = store.mark_retry("123", "10001", trace_id=record.trace_id)
+    assert matched is not None
+    assert matched.retry_count == 1
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_update_last_extracted_trace_mismatch_returns_none() -> None:
+    """update_last_extracted 传入不匹配 trace_id 时返回 None 且不写入。"""
+    store = SessionStore()
+    record = _start(store)
+    assert record.trace_id is not None
+
+    updated = store.update_last_extracted(
+        "123",
+        "10001",
+        {"book_name": "旧提交结果"},
+        trace_id="stale-trace",
+    )
+    assert updated is None
+    after = store.get("123", "10001")
+    assert after is not None
+    assert after.last_extracted is None
+
+    # 匹配 trace 时正常写入
+    matched = store.update_last_extracted(
+        "123",
+        "10001",
+        {"book_name": "新会话结果"},
+        trace_id=record.trace_id,
+    )
+    assert matched is not None
+    assert matched.last_extracted == {"book_name": "新会话结果"}
+    store.close()

@@ -165,19 +165,22 @@ async def handle_submission(
 
     """
     store = get_session_store()
-    if not store.try_claim(str(group_id), str(user_id)):
+    group_key, user_key = str(group_id), str(user_id)
+    # 先确认会话存在且仍待处理，再用该会话的 trace 申请处理权：
+    # claim 与 trace 绑定后，重审产生的新会话不会被旧提交的残留占位锁死。
+    record = store.get(group_key, user_key)
+    if record is None or record.status != "waiting":
+        return "当前没有待处理的验证请求。"
+    claim_trace = record.trace_id or ""
+    if not store.try_claim(group_key, user_key, claim_trace):
         return "当前没有待处理的验证请求。"
     if reply_message_id:
-        store.set_last_image_message(str(group_id), str(user_id), reply_message_id)
+        store.set_last_image_message(group_key, user_key, reply_message_id)
     try:
-        record = store.get(str(group_id), str(user_id))
-        if record is None or record.status != "waiting":
-            return "当前没有待处理的验证请求。"
-
         early = await _sync_submitter(bot, group_id, user_id, record)
         if early is not None:
             return early
-        record = store.get(str(group_id), str(user_id)) or record
+        record = store.get(group_key, user_key) or record
 
         # 公告闸门：**先查公告、再验图**（用户 2026-10-07 拍板）。
         gate_block = await _notice_gate_block(bot, group_id, user_id, record)
@@ -202,7 +205,7 @@ async def handle_submission(
             logger.info(
                 "信息不足 trace={} group={} user={}", record.trace_id, group_id, user_id
             )
-            return await _handle_insufficient(bot, group_id, user_id)
+            return await _handle_insufficient(bot, group_id, user_id, record=record)
 
         reject_reason = await _decide_reject_reason(evidence, group_id)
 
@@ -214,11 +217,15 @@ async def handle_submission(
                 reject_reason,
                 record.trace_id,
             )
-            return await _handle_reject(bot, group_id, user_id, evidence, reject_reason)
+            return await _handle_reject(
+                bot, group_id, user_id, evidence, reject_reason, record=record
+            )
 
         return await _vision_review(bot, group_id, user_id, image_url, record)
     finally:
-        store.release(str(group_id), str(user_id))
+        # 只释放在最初 claim 时绑定的 trace；record 在上面被重新赋值过，
+        # 旧提交的 finally 也不能误清新提交接管的 claim。
+        store.release(group_key, user_key, claim_trace)
 
 
 async def _decide_reject_reason(
@@ -351,7 +358,12 @@ async def _handle_vision_fallback(
 ) -> Reply:
     """OCR 识别不出（或 OCR 已停用）时改用视觉模型看图判定。"""
     try:
-        verdict = await vision.vision_fallback(image_url, group_id)
+        verdict = await vision.vision_fallback(
+            image_url,
+            group_id,
+            trace_id=record.trace_id,
+            user_id=user_id,
+        )
     except vision.VisionInsufficientBalanceError as exc:
         logger.warning(
             "视觉判定不可用：API 账户余额不足 group={} user={} trace={}: {}",
@@ -360,7 +372,28 @@ async def _handle_vision_fallback(
             record.trace_id,
             exc,
         )
-        return await _increment_retry(bot, group_id, user_id, kind=VISION_BALANCE_KIND)
+        return await _increment_retry(
+            bot, group_id, user_id, kind=VISION_BALANCE_KIND, record=record
+        )
+    except vision.VisionUnavailableError as exc:
+        # 第三方视觉服务故障（超时/连接失败/5xx/429）不扣成员重试次数，
+        # 也不重置会话超时窗口：仅记录事件并提示稍后重发。
+        logger.warning(
+            "视觉兜底上游服务不可用，不扣重试 group={} user={} trace={}: {}",
+            group_id,
+            user_id,
+            record.trace_id,
+            exc,
+        )
+        await _record_event(
+            record,
+            event_type="verify.vision_unavailable",
+            success=False,
+            detail={"error": str(exc)},
+        )
+        return (
+            f"识别服务暂时不可用，请稍后重新发送截图。{_trace_suffix(record.trace_id)}"
+        )
     if verdict is not None:
         fallback_evidence = vision.verdict_to_evidence(verdict)
         await _persist_last_extracted(record, fallback_evidence)
@@ -392,7 +425,7 @@ async def _handle_vision_fallback(
                     record.trace_id,
                 )
                 return await _handle_reject(
-                    bot, group_id, user_id, fallback_evidence, conflict
+                    bot, group_id, user_id, fallback_evidence, conflict, record=record
                 )
             logger.info(
                 "视觉判定通过 group={} user={} trace={}",
@@ -414,8 +447,9 @@ async def _handle_vision_fallback(
             user_id,
             fallback_evidence,
             verdict.reason,
+            record=record,
         )
-    return await _handle_ocr_failure(bot, group_id, user_id)
+    return await _handle_ocr_failure(bot, group_id, user_id, record=record)
 
 
 async def _vision_review(
@@ -431,10 +465,26 @@ async def _vision_review(
 
     """
     try:
-        vision_verdict = await vision.vision_fallback(image_url, group_id)
+        vision_verdict = await vision.vision_fallback(
+            image_url,
+            group_id,
+            trace_id=record.trace_id,
+            user_id=user_id,
+        )
     except vision.VisionInsufficientBalanceError as exc:
         logger.warning(
             "视觉复核不可用：API 账户余额不足 group={} user={} trace={}: {}",
+            group_id,
+            user_id,
+            record.trace_id,
+            exc,
+        )
+        vision_verdict = None
+    except vision.VisionUnavailableError as exc:
+        # OCR 已通过，视觉复核属第二道防线；上游暂时不可用时按「不可用
+        # 则放行」处理（与旧版把超时当普通异常返回 None 的行为一致）。
+        logger.warning(
+            "视觉复核不可用：上游服务暂时不可用 group={} user={} trace={}: {}",
             group_id,
             user_id,
             record.trace_id,
@@ -472,6 +522,7 @@ async def _vision_review(
                 user_id,
                 fallback_evidence,
                 vision_verdict.reason,
+                record=record,
             )
         conflict = policy.reviewer_author_reason(group_id, vision_verdict.reader_name)
         if conflict is not None:
@@ -484,7 +535,7 @@ async def _vision_review(
             )
             fallback_evidence = vision.verdict_to_evidence(vision_verdict)
             return await _handle_reject(
-                bot, group_id, user_id, fallback_evidence, conflict
+                bot, group_id, user_id, fallback_evidence, conflict, record=record
             )
         logger.info(
             "视觉复核通过 group={} user={} trace={}",
@@ -924,18 +975,28 @@ async def admin_decision(
     return "已将该成员移出群聊。" if kicked else "踢出失败，请检查机器人权限。"
 
 
-async def _handle_ocr_failure(bot: Bot, group_id: int, user_id: int) -> str:
+async def _handle_ocr_failure(
+    bot: Bot,
+    group_id: int,
+    user_id: int,
+    record: SessionRecord | None = None,
+) -> str:
     """FR8：OCR 调用失败，重试计数 +1。"""
-    return await _increment_retry(bot, group_id, user_id, kind="识别失败")
+    return await _increment_retry(
+        bot, group_id, user_id, kind="识别失败", record=record
+    )
 
 
 async def _handle_insufficient(
     bot: Bot,
     group_id: int,
     user_id: int,
+    record: SessionRecord | None = None,
 ) -> str:
     """FR8：信息不足，重试计数 +1。"""
-    return await _increment_retry(bot, group_id, user_id, kind="信息不足")
+    return await _increment_retry(
+        bot, group_id, user_id, kind="信息不足", record=record
+    )
 
 
 async def _handle_download_failure(group_id: int, user_id: int) -> str:
@@ -973,6 +1034,7 @@ async def _increment_retry(
     *,
     kind: str,
     evidence: ReadingEvidence | None = None,
+    record: SessionRecord | None = None,
 ) -> str:
     """识别/判定失败：重试计数 +1；达上限则转入管理员决策（FR8）。
 
@@ -983,10 +1045,17 @@ async def _increment_retry(
         kind: 失败类别，用于拼装面向成员的提示文案。
         evidence: 本次截图的识别结果，达上限转管理员时附带（用于增强
             管理员通知中的书名/作者/评分等信息）。
+        record: 发起本次提交的会话记录。传入时把它的 ``trace_id`` 交给
+            :meth:`SessionStore.mark_retry` 做归属校验：旧会话提交的
+            迟到失败不会给重审后的新会话计数。
 
     """
     store = get_session_store()
-    updated = store.mark_retry(str(group_id), str(user_id))
+    updated = store.mark_retry(
+        str(group_id),
+        str(user_id),
+        trace_id=record.trace_id if record is not None else None,
+    )
     if updated is None:
         return "当前没有待处理的验证请求。"
     await _persist_session(updated)
@@ -1137,6 +1206,8 @@ async def _handle_reject(
     user_id: int,
     evidence: ReadingEvidence,
     reason: str | None,
+    *,
+    record: SessionRecord | None = None,
 ) -> str:
     """FR6：验证未通过 —— 计入重试；连续失败达上限才转管理员决策。
 
@@ -1147,7 +1218,19 @@ async def _handle_reject(
     store = get_session_store()
 
     cur = store.get(str(group_id), str(user_id))
-    trace = cur.trace_id if cur else None
+    # 旧会话提交的拒绝处理不得作用在重审后的新会话上：trace 不一致直接
+    # 忽略（否则 member 缺失分支还会把新会话直接置为 rejected）。
+    if record is not None and (cur is None or cur.trace_id != record.trace_id):
+        logger.info(
+            "忽略旧会话提交的拒绝处理 group={} user={} "
+            "submit_trace={} current_trace={}",
+            group_id,
+            user_id,
+            record.trace_id,
+            cur.trace_id if cur else None,
+        )
+        return "当前没有待处理的验证请求。"
+    trace = record.trace_id if record is not None else (cur.trace_id if cur else None)
 
     member = await actions.get_member_info(bot, group_id, user_id)
     if member is None:
@@ -1194,6 +1277,7 @@ async def _handle_reject(
         user_id,
         kind=f"验证未通过（{reason}）" if reason else "验证未通过",
         evidence=evidence,
+        record=record,
     )
 
 
@@ -1686,6 +1770,7 @@ async def _persist_last_extracted(
         record.group_id,
         record.user_id,
         _to_dict(evidence),
+        trace_id=record.trace_id,
     )
     await _persist_session(updated)
 

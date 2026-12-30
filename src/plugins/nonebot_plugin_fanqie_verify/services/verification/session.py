@@ -89,8 +89,9 @@ class SessionStore:
         self._admin_timeout_callback: TimeoutCallback | None = None
         self._reminder_callback: ReminderCallback | None = None
         self._closed = False
-        # 正在处理中的会话（防并发重复处理同一会话）。
-        self._processing: set[_SessionKey] = set()
+        # 正在处理中的会话（防并发重复处理同一会话）。值为持有 claim 的
+        # 提交所归属的 trace_id：旧提交的失败收尾不能误伤重审后的新会话。
+        self._processing: dict[_SessionKey, str] = {}
         # 私聊验证：账号 → 已选目标群（多群待验证时记录用户的选定群）。
         self._private_targets: dict[str, str] = {}
         # 成员最近一次提交图片的消息 id（供超时通报引用原消息）。
@@ -114,17 +115,61 @@ class SessionStore:
         """返回活跃会话记录；不存在时返回 ``None``。"""
         return self._sessions.get((group_id, user_id))
 
-    def try_claim(self, group_id: str, user_id: str) -> bool:
-        """原子标记会话为「处理中」防并发重复处理；已在处理时返回 False。"""
+    def try_claim(
+        self,
+        group_id: str,
+        user_id: str,
+        trace_id: str | None = None,
+    ) -> bool:
+        """原子标记会话为「处理中」防并发重复处理；已在处理时返回 False。
+
+        claim 与提交所属 trace_id 绑定：
+
+        - 已被**同一 trace** 占用 → 返回 ``False``（同一提交并发重入）；
+        - 被别的 trace 占用（旧会话提交在超时/重审后留下的残留）→ 接管
+          并返回 ``True``，否则重审后的新提交会被旧提交永久锁死；
+        - 未占用 → 占用并返回 ``True``。
+
+        Args:
+            group_id: 群号。
+            user_id: 成员 QQ 号。
+            trace_id: 本次提交所属 trace；为 ``None`` 时取当前会话的
+                ``trace_id``（无会话时用空串哨兵），兼容无参调用。
+
+        """
         key = (group_id, user_id)
-        if key in self._processing:
+        if trace_id is None:
+            record = self.get(group_id, user_id)
+            trace_id = (record.trace_id if record is not None else None) or ""
+        holder = self._processing.get(key)
+        if holder is not None and holder == trace_id:
             return False
-        self._processing.add(key)
+        # 未占用，或持有者是旧 trace 残留 → 占用/接管。
+        self._processing[key] = trace_id
         return True
 
-    def release(self, group_id: str, user_id: str) -> None:
-        """清除会话的「处理中」标记。"""
-        self._processing.discard((group_id, user_id))
+    def release(
+        self,
+        group_id: str,
+        user_id: str,
+        trace_id: str | None = None,
+    ) -> None:
+        """清除会话的「处理中」标记。
+
+        Args:
+            group_id: 群号。
+            user_id: 成员 QQ 号。
+            trace_id: 释放方所属 trace。为 ``None`` 时直接清除（兼容旧
+                调用）；否则仅当当前持有者就是该 trace 才清除 —— 旧提交
+                的 ``finally`` 不能把新提交刚接管的 claim 释放掉。
+
+        """
+        key = (group_id, user_id)
+        if trace_id is None:
+            self._processing.pop(key, None)
+            return
+        if self._processing.get(key) == trace_id:
+            self._processing.pop(key, None)
 
     def is_waiting(self, group_id: str, user_id: str) -> bool:
         """该成员是否存在处于 waiting 状态的会话。"""
@@ -220,6 +265,9 @@ class SessionStore:
         """
         key = (group_id, user_id)
         self._cancel_timeout(key)
+        # 旧会话的处理中占位随会话重置一并作废：重审/重开流程后，
+        # 残留的旧 claim 不应挡住新会话的第一次提交。
+        self._processing.pop(key, None)
 
         now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=plugin_config.fanqie_response_timeout)
@@ -238,17 +286,32 @@ class SessionStore:
         self._schedule_timeout(key)
         return record
 
-    def mark_retry(self, group_id: str, user_id: str) -> SessionRecord | None:
+    def mark_retry(
+        self,
+        group_id: str,
+        user_id: str,
+        *,
+        trace_id: str | None = None,
+    ) -> SessionRecord | None:
         """识别失败一次，重试计数 +1 并重置超时窗口。
 
         每次失败重试都重新计算超时截止时间（``expires_at``）并重新调度
         超时任务：固定窗口会随失败次数被逐步吃掉，导致成员来不及完成验证
         （超时未与重试机制绑定）。重置后成员每次失败都有完整的新窗口。
 
+        Args:
+            group_id: 群号。
+            user_id: 成员 QQ 号。
+            trace_id: 发起本次失败的提交所属 trace。传入且与当前会话的
+                ``trace_id`` 不一致时返回 ``None`` 且不做任何修改 —— 防止
+                旧会话提交的超时/失败收尾把新会话的计数 +1 或重置超时。
+
         """
         key = (group_id, user_id)
         record = self.get(group_id, user_id)
         if record is None:
+            return None
+        if trace_id is not None and record.trace_id != trace_id:
             return None
         self._cancel_timeout(key)
         data = record.to_db_dict()
@@ -293,10 +356,25 @@ class SessionStore:
         *,
         is_muted: bool | None = None,
         status: str | None = None,
+        trace_id: str | None = None,
     ) -> SessionRecord | None:
-        """更新会话的提取结果、禁言状态或状态。"""
+        """更新会话的提取结果、禁言状态或状态。
+
+        Args:
+            group_id: 群号。
+            user_id: 成员 QQ 号。
+            last_extracted: 最近一次提取结果字典。
+            is_muted: 是否禁言；``None`` 表示不变。
+            status: 会话状态；``None`` 表示不变。
+            trace_id: 写入方所属 trace。传入且与当前会话的 ``trace_id``
+                不一致时返回 ``None`` 且不做任何修改 —— 旧提交的识别结果
+                不应写进重审后的新会话。
+
+        """
         record = self.get(group_id, user_id)
         if record is None:
+            return None
+        if trace_id is not None and record.trace_id != trace_id:
             return None
         data = record.to_db_dict()
         data["last_extracted"] = last_extracted

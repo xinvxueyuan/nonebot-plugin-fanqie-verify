@@ -1945,3 +1945,123 @@ async def test_vision_insufficient_balance_cap_copy(
     record = get_session_store().get("123", "10001")
     assert record is not None and record.status == "awaiting_admin"
     assert noted, "达上限必须仍通知管理员（文案极简不改流程）"
+
+
+# ---------------------------------------------------------------------------
+# 事故回归：旧提交持有 claim → 重审替换会话 → 新提交可用、旧失败不污染新会话
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_stale_claim_does_not_block_new_submission_after_review(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """复现 2026-12-29 事故链：旧 claim 不锁死新提交，旧失败不 +1 新会话。"""
+    from unittest.mock import AsyncMock
+
+    from src.plugins.nonebot_plugin_fanqie_verify.core.config import plugin_config
+
+    bot: Any = FakeBot()
+    await start_verification(bot, group_id=123, user_id=10001)
+    store = get_session_store()
+    old_record = store.get("123", "10001")
+    assert old_record is not None and old_record.trace_id is not None
+    # 旧提交（视觉调用挂起）占着 claim
+    assert store.try_claim("123", "10001", old_record.trace_id) is True
+
+    # 会话超时后用户发「重审」：start 创建新会话（新 trace、retry 归零）
+    reply = await review_verification(bot, group_id=123, user_id=10001)
+    assert "重新发起验证" in _reply_text(reply)
+    new_record = store.get("123", "10001")
+    assert new_record is not None
+    assert new_record.trace_id is not None
+    assert new_record.trace_id != old_record.trace_id
+
+    # 新提交应能正常 claim 并走到识别（仅视觉模式、视觉返回 None → 识别失败）
+    monkeypatch.setattr(plugin_config, "fanqie_ocr_enabled", False)
+    monkeypatch.setattr(
+        flow_module.vision, "vision_fallback", AsyncMock(return_value=None)
+    )
+    result = await handle_submission(
+        bot,
+        group_id=123,
+        user_id=10001,
+        image_url="https://example.com/shelf.png",
+    )
+    text = _reply_text(result)
+    assert "当前没有待处理的验证请求" not in text
+    assert "识别失败" in text
+    after_new = store.get("123", "10001")
+    assert after_new is not None
+    assert after_new.retry_count == 1
+    assert after_new.status == "waiting"
+
+    # 旧提交迟到的失败收尾：不给新会话 +1 retry，不改状态与 expires_at，
+    # 文案里也不应出现新会话的 trace。
+    before_retry = after_new.retry_count
+    before_expires = after_new.expires_at
+    stale_reply = await flow_module._handle_ocr_failure(
+        bot, 123, 10001, record=old_record
+    )
+    assert "当前没有待处理的验证请求" in stale_reply
+    assert new_record.trace_id not in stale_reply
+    final = store.get("123", "10001")
+    assert final is not None
+    assert final.retry_count == before_retry
+    assert final.expires_at == before_expires
+    assert final.status == "waiting"
+
+
+@pytest.mark.asyncio
+async def test_vision_unavailable_does_not_consume_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """视觉上游故障（超时等）：不扣重试次数、保持 waiting、记录专属事件。"""
+    from unittest.mock import AsyncMock
+
+    from src.plugins.nonebot_plugin_fanqie_verify.core.config import plugin_config
+    from src.plugins.nonebot_plugin_fanqie_verify.services.verification import vision
+
+    monkeypatch.setattr(plugin_config, "fanqie_ocr_enabled", False)
+    monkeypatch.setattr(plugin_config, "fanqie_max_attempts", 3)
+    monkeypatch.setattr(
+        flow_module.vision,
+        "vision_fallback",
+        AsyncMock(side_effect=vision.VisionUnavailableError("Request timed out")),
+    )
+    events: list[tuple[str | None, dict[str, Any] | None]] = []
+
+    async def capture_event(_record: Any, **kwargs: Any) -> None:
+        events.append((kwargs.get("event_type"), kwargs.get("detail")))
+
+    monkeypatch.setattr(flow_module, "_record_event", capture_event)
+
+    bot: Any = FakeBot()
+    await start_verification(bot, group_id=123, user_id=10001)
+    store = get_session_store()
+    before = store.get("123", "10001")
+    assert before is not None
+
+    reply = await handle_submission(
+        bot,
+        group_id=123,
+        user_id=10001,
+        image_url="https://example.com/shelf.png",
+    )
+    text = _reply_text(reply)
+    assert "识别服务暂时不可用" in text
+    assert "请稍后重新发送截图" in text
+    assert before.trace_id is not None
+    assert f"（追踪ID: {before.trace_id}）" in text
+
+    after = store.get("123", "10001")
+    assert after is not None
+    assert after.retry_count == 0
+    assert after.status == "waiting"
+    assert after.expires_at == before.expires_at
+
+    unavailable = [detail for (t, detail) in events if t == "verify.vision_unavailable"]
+    assert unavailable, events
+    assert unavailable[0] is not None
+    assert "Request timed out" in str(unavailable[0].get("error"))
+    assert not [detail for (t, detail) in events if t == "verify.retry"]
