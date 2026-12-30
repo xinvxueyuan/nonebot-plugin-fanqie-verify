@@ -5,6 +5,12 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。0.x 阶段不稳定的破坏性变更按次版本号递增。
 
+## [0.5.1] - 2026-12-30
+
+### 修复
+
+- **sdist 改用 POSIX pax tar 格式**：`[build-system]` 由 `uv_build>=0.11.8,<0.13` 升到 `uv_build>=0.14.0,<0.15`（uv 0.13+ 的 tar-codec 写 pax 头），消除 PyPI「存档包含 gnu 风格 tar 头文件」弃用告警。
+
 ## [0.5.0] - 2026-12-30
 
 ### 修复
@@ -131,6 +137,7 @@
 - 首个版本：新成员入群后要求发送自己发布的番茄小说书评详情页截图，
   OCR 识别书评信息并依据放行策略自动通过，失败则通知管理员决策。
 
+[0.5.1]: https://github.com/xinvxueyuan/nonebot-plugin-fanqie-verify/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/xinvxueyuan/nonebot-plugin-fanqie-verify/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/xinvxueyuan/nonebot-plugin-fanqie-verify/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/xinvxueyuan/nonebot-plugin-fanqie-verify/releases/tag/v0.3.0
