@@ -5,6 +5,18 @@
 格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循
 [语义化版本](https://semver.org/lang/zh-CN/)。0.x 阶段不稳定的破坏性变更按次版本号递增。
 
+## [0.5.0] - 2026-12-30
+
+### 修复
+
+- **重审后新提交被旧提交的「处理中」占位锁死**：`SessionStore` 的处理中占位改为与提交所属 `trace_id` 绑定（`try_claim` / `release` 均带 trace；`start()` 开新会话时清掉旧占位）。此前旧提交挂起（如视觉接口卡住）时成员被重审后重发截图，会被误判为「当前没有待处理的验证请求」而直接丢弃。
+- **失败计数记到了别的会话**：`mark_retry` / `update_last_extracted` 增加 `trace_id` 校验，旧提交迟到的失败收尾不再给重审后的新会话 +1 重试次数、不写它的提取结果，追踪 ID 也不会再指错会话。
+- **视觉兜底日志缺少上下文**：`vision_fallback` 增加 `trace_id` / `user_id` 参数，超时、解析失败、余额不足等日志均带上 group / user / trace。
+
+### 新增
+
+- **视觉上游故障单独分支**：新增 `VisionUnavailableError`（超时 / 连接失败 / HTTP 5xx / 429）。命中时不再按「识别失败」扣成员重试次数，也不重置超时窗口，记 `verify.vision_unavailable` 事件并提示「识别服务暂时不可用，请稍后重新发送截图」；HTTP 402 余额不足与普通 4xx 分支保持原样。
+
 ## [0.4.0] - 2026-09-23
 
 ⚠️ **本版本包含破坏性变更，升级前请先阅读「破坏性变更」一节。**
@@ -119,6 +131,7 @@
 - 首个版本：新成员入群后要求发送自己发布的番茄小说书评详情页截图，
   OCR 识别书评信息并依据放行策略自动通过，失败则通知管理员决策。
 
+[0.5.0]: https://github.com/xinvxueyuan/nonebot-plugin-fanqie-verify/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/xinvxueyuan/nonebot-plugin-fanqie-verify/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/xinvxueyuan/nonebot-plugin-fanqie-verify/releases/tag/v0.3.0
 [0.2.0]: https://github.com/xinvxueyuan/nonebot-plugin-fanqie-verify/releases/tag/v0.2.0
